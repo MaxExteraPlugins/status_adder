@@ -2,7 +2,7 @@ __id__ = "status_adder"
 __name__ = "Status Adder"
 __description__ = "Позволяет добавлять кастомные статусы в стиле Discord в качестве имени и быстро переключаться между ними. \n\nСсылка на документацию в настройках плагина!"
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.9.4"
+__version__ = "1.9.5"
 __icon__ = "MaxExteraPluginsStickers/16"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -54,14 +54,14 @@ def _is_home_dialogs(fragment):
         if class_name != "org.telegram.ui.DialogsActivity":
             return False
         try:
-            folder_id = int(fragment.folderId)
-            if folder_id != 0:
+            folder_id = get_private_field(fragment, "folderId")
+            if folder_id is not None and int(folder_id) != 0:
                 return False
         except Exception:
             pass
         try:
-            only_select = bool(fragment.onlySelect)
-            if only_select:
+            only_select = get_private_field(fragment, "onlySelect")
+            if bool(only_select):
                 return False
         except Exception:
             pass
@@ -87,6 +87,14 @@ def _has_sliding_fragment(fragment):
 
 
 def _find_home_fragment():
+    try:
+        LaunchActivity = jclass("org.telegram.ui.LaunchActivity")
+        if hasattr(LaunchActivity, "getLastFragmentIncludeMainTabs"):
+            f = LaunchActivity.getLastFragmentIncludeMainTabs()
+            if f is not None and _is_home_dialogs(f):
+                return f
+    except Exception:
+        pass
     try:
         f = get_last_fragment()
         if f is not None and _is_home_dialogs(f):
@@ -289,12 +297,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -319,19 +342,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -354,30 +386,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -433,7 +469,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -496,25 +532,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -595,26 +613,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -628,7 +628,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -643,7 +644,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -658,11 +659,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -670,7 +672,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -682,7 +683,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -723,7 +727,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -783,6 +787,7 @@ class EmojiNamePlugin(BasePlugin):
         self._home_fragment_ref = None
         self._alive = True
         self._sliding_open = False
+        self._sliding_watcher_active = False
         self._inject_gen = 0
         try:
             dialogs_clazz = find_class("org.telegram.ui.DialogsActivity")
@@ -813,23 +818,75 @@ class EmojiNamePlugin(BasePlugin):
         if self.get_setting("show_in_drawer", True):
             self._add_drawer_item()
 
-        self._start_inject_loop()
+        if self.get_setting("show_on_main", True):
+            self._start_inject_loop()
 
     def on_plugin_unload(self):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
         self._alive = False
+        self._sliding_watcher_active = False
         self._inject_gen += 1
+        self._remove_actionbar_button()
         self._injected_btn = None
         self._home_fragment_ref = None
         self._remove_drawer_item()
 
     def on_app_event(self, event_type: AppEvent):
+        if hasattr(self, "_author_helper"):
+            self._author_helper.on_event(event_type)
         if event_type in (AppEvent.START, AppEvent.RESUME):
             self._init_base_name()
+            if self.get_setting("show_on_main", True) and not self._is_button_present():
+                self._start_inject_loop()
+
+    def _is_button_present(self):
+        try:
+            btn = getattr(self, "_injected_btn", None)
+            if btn is not None and btn.getParent() is not None:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _remove_actionbar_button(self):
+        frag_ref = getattr(self, "_home_fragment_ref", None)
+        btn_ref = getattr(self, "_injected_btn", None)
+        self._injected_btn = None
+
+        def do_remove():
+            try:
+                frag = frag_ref or _find_home_fragment()
+                if frag is not None:
+                    ab = frag.getActionBar()
+                    if ab is not None:
+                        menu = ab.createMenu()
+                        if menu is not None:
+                            item = menu.getItem(BUTTON_ID)
+                            if item is not None:
+                                menu.removeView(item)
+            except Exception:
+                pass
+            try:
+                if btn_ref is not None:
+                    parent = btn_ref.getParent()
+                    if parent is not None:
+                        parent.removeView(btn_ref)
+            except Exception:
+                pass
+
+        run_on_ui_thread(do_remove)
+
+    def _on_show_on_main_toggle(self, enabled: bool):
+        if enabled:
             self._start_inject_loop()
+        else:
+            self._inject_gen += 1
+            self._remove_actionbar_button()
 
     def _start_inject_loop(self):
+        if not self.get_setting("show_on_main", True):
+            return
         self._inject_gen += 1
         gen = self._inject_gen
         delays = [500, 1500, 3000, 6000, 10000]
@@ -839,23 +896,34 @@ class EmojiNamePlugin(BasePlugin):
     def _try_inject_gen(self, gen):
         if gen != self._inject_gen or not self._alive:
             return
-        self._try_inject()
+        if not self.get_setting("show_on_main", True):
+            self._inject_gen += 1
+            return
+        if self._is_button_present():
+            self._inject_gen += 1
+            return
+        if self._try_inject():
+            self._inject_gen += 1
 
     def _get_key(self, name):
         return f"{name}_{_get_account_num()}"
 
     def _init_base_name(self):
         key = self._get_key("base_name")
+        last_key = self._get_key("base_last_name")
         existing = self.get_setting(key, "")
-        if not existing:
+        existing_last = self.get_setting(last_key, None)
+        if not existing or existing_last is None:
             try:
                 uc = get_user_config()
                 user = uc.getCurrentUser()
                 if user:
                     first = getattr(user, "first_name", "") or ""
                     last = getattr(user, "last_name", "") or ""
-                    full = (first + " " + last).strip() if last else first
-                    self.set_setting(key, full)
+                    if not existing:
+                        self.set_setting(key, first)
+                    if existing_last is None:
+                        self.set_setting(last_key, last)
             except Exception:
                 pass
 
@@ -921,12 +989,18 @@ class EmojiNamePlugin(BasePlugin):
         self._start_sliding_watcher()
 
     def _start_sliding_watcher(self):
+        if getattr(self, "_sliding_watcher_active", False):
+            return
+        self._sliding_watcher_active = True
+
         def watch():
             if not self._alive:
+                self._sliding_watcher_active = False
                 return
             frag = self._home_fragment_ref
             if frag is None:
                 self._sliding_open = False
+                self._sliding_watcher_active = False
                 return
             if _has_sliding_fragment(frag):
                 self._sliding_open = True
@@ -940,6 +1014,7 @@ class EmojiNamePlugin(BasePlugin):
                 run_on_ui_thread(watch, 300)
             else:
                 self._sliding_open = False
+                self._sliding_watcher_active = False
                 try:
                     btn = self._injected_btn
                     if btn is not None and self.get_setting("show_on_main", True):
@@ -1036,42 +1111,55 @@ class EmojiNamePlugin(BasePlugin):
                 new_first = fmt.replace("{name}", base_name).replace("{status}", emoji).replace("{caption}", caption)
                 new_first = " ".join(new_first.split()).strip()
 
+            new_first = new_first[:64].strip() or base_name[:64]
+
+            saved_last = self.get_setting(self._get_key("base_last_name"), None)
+            cur_last = getattr(current_user, "last_name", "") or ""
+            preserved_last = cur_last if cur_last else (str(saved_last) if saved_last else "")
+
             TL_updateProfile = jclass("org.telegram.tgnet.tl.TL_account$updateProfile")
             req = TL_updateProfile()
             req.flags = 3
             req.first_name = new_first
-            req.last_name = ""
+            req.last_name = preserved_last
 
-            current_user.first_name = new_first
-            current_user.last_name = ""
-
-            mc = get_messages_controller()
-            user_id = JLong(current_user.id)
-            cached_user = mc.getUser(user_id)
-            if cached_user is not None:
-                cached_user.first_name = new_first
-                cached_user.last_name = ""
-
-            uc.saveConfig(True)
-
-            NC = jclass("org.telegram.messenger.NotificationCenter")
-            MessagesController = jclass("org.telegram.messenger.MessagesController")
-            nc = get_notification_center()
-            nc.postNotificationName(NC.mainUserInfoChanged)
-            nc.postNotificationName(NC.updateInterfaces, JInteger(MessagesController.UPDATE_MASK_NAME))
-
+            acc = _get_account_num()
             cm = get_connections_manager()
             display_name = new_first
+            target_uid = current_user.id
 
             def on_response(response, error):
-                if error:
+                if error is not None:
                     run_on_ui_thread(
                         lambda: BulletinHelper.show_error("Ошибка обновления имени")
                     )
-                else:
-                    run_on_ui_thread(
-                        lambda: BulletinHelper.show_success(f"Имя обновлено: {display_name}")
-                    )
+                    return
+
+                def apply_local():
+                    try:
+                        UserConfig = jclass("org.telegram.messenger.UserConfig")
+                        MessagesController = jclass("org.telegram.messenger.MessagesController")
+                        NC = jclass("org.telegram.messenger.NotificationCenter")
+                        u_cfg = UserConfig.getInstance(acc)
+                        u = u_cfg.getCurrentUser()
+                        if u is not None:
+                            u.first_name = display_name
+                            u.last_name = preserved_last
+                        mc_inst = MessagesController.getInstance(acc)
+                        if mc_inst is not None:
+                            cached_u = mc_inst.getUser(JLong(target_uid))
+                            if cached_u is not None:
+                                cached_u.first_name = display_name
+                                cached_u.last_name = preserved_last
+                        u_cfg.saveConfig(True)
+                        nc_inst = NC.getInstance(acc)
+                        nc_inst.postNotificationName(NC.mainUserInfoChanged)
+                        nc_inst.postNotificationName(NC.updateInterfaces, JInteger(MessagesController.UPDATE_MASK_NAME))
+                    except Exception:
+                        pass
+                    BulletinHelper.show_success(f"Имя обновлено: {display_name}")
+
+                run_on_ui_thread(apply_local)
 
             from client_utils import RequestCallback
             cm.sendRequest(req, RequestCallback(on_response))
@@ -1461,10 +1549,6 @@ class EmojiNamePlugin(BasePlugin):
                 on_click=self._on_reset_templates_click,
             )
         )
-        if hasattr(self, "_author_helper"):
-
-            return self._author_helper.prepend_settings(items)
-
         return items
 
     def create_settings(self):
@@ -1541,6 +1625,7 @@ class EmojiNamePlugin(BasePlugin):
                 key="show_on_main",
                 text="На главном экране",
                 default=True,
+                on_change=self._on_show_on_main_toggle,
             )
         )
         items.append(

@@ -2,7 +2,7 @@ __id__ = "status_adder"
 __name__ = "Status Adder"
 __description__ = "Позволяет добавлять кастомные статусы в стиле Discord в качестве имени и быстро переключаться между ними. \n\nСсылка на документацию в настройках плагина!"
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.9.7"
+__version__ = "1.9.9"
 __icon__ = "MaxExteraPluginsStickers/16"
 __min_version__ = "13.1.1"
 __app_version__ = ">=12.5.1"
@@ -438,8 +438,9 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from org.telegram.tgnet import ConnectionsManager
             from client_utils import RequestCallback
+            from java import jclass as _jclass
             clean_user = str(username or "").lstrip("@")
             if not clean_user:
                 return
@@ -447,7 +448,17 @@ class AuthorChannelHelper:
             mc = MessagesController.getInstance(acc)
             if not mc:
                 return
-            req = TLRPC.TL_contacts_resolveUsername()
+            req = None
+            for _cls_name in ("org.telegram.tlgen.TLMethod_contacts_resolveUsername", "org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername"):
+                try:
+                    _c = _jclass(_cls_name)
+                    if _c is not None:
+                        req = _c()
+                        break
+                except Exception:
+                    pass
+            if req is None:
+                return
             req.username = clean_user
             helper_ref = self
             def _on_resolved(response, error):
@@ -1280,7 +1291,15 @@ class EmojiNamePlugin(BasePlugin):
             cur_last = getattr(current_user, "last_name", "") or ""
             preserved_last = cur_last if cur_last else (str(saved_last) if saved_last else "")
 
-            TL_updateProfile = jclass("org.telegram.tgnet.tl.TL_account$updateProfile")
+            TL_updateProfile = None
+            for _cls_name in ("org.telegram.tlgen.TLMethod_account_updateProfile", "org.telegram.tgnet.tl.TL_account$updateProfile"):
+                try:
+                    TL_updateProfile = jclass(_cls_name)
+                    break
+                except Exception:
+                    pass
+            if TL_updateProfile is None:
+                return False
             req = TL_updateProfile()
             req.flags = 3
             req.first_name = new_first
